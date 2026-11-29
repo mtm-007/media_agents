@@ -7,3 +7,4 @@ truststore>=0.8.0
 pillow>=10.0.0
 jupyter>=1.0.0
 ipykernel>=6.0.0
+groq
