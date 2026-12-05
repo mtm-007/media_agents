@@ -1,24 +1,27 @@
 #!/usr/bin/env bash
-# setup.sh — get stable-diffusion.cpp (prebuilt if possible, else compile) and download model weights.
+# setup.sh — get stable-diffusion.cpp (compile by default, prebuilt optional) and download model weights.
 #
 # Usage (from anywhere):
-#   bash setup.sh              # prebuilt binary (fallback: compile) + SD-Turbo + TAESD
-#   bash setup.sh --build      # skip the prebuilt download, always compile
-#   bash setup.sh --with-flux  # also FLUX.1-schnell GGUF files (~11GB, gated VAE)
+#   bash setup.sh                # compile from source (default) + SD-Turbo + TAESD
+#   bash setup.sh --prebuilt     # try a prebuilt release first, compile if it fails
+#   bash setup.sh --rebuild      # delete the existing build and compile again
+#   bash setup.sh --with-flux    # also FLUX.1-schnell GGUF files (~11GB, gated VAE)
 #   (flags can be combined)
 #
-# Env: JOBS=2 bash setup.sh   # override parallel compile jobs
+# Env: JOBS=2 bash setup.sh      # override parallel compile jobs
 set -euo pipefail
 
 # Always work relative to this script, so paths match server.py's defaults
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
 WITH_FLUX=0
-FORCE_BUILD=0
+PREBUILT=0
+REBUILD=0
 for arg in "$@"; do
   case "$arg" in
     --with-flux) WITH_FLUX=1 ;;
-    --build)     FORCE_BUILD=1 ;;
+    --prebuilt)  PREBUILT=1 ;;
+    --rebuild)   REBUILD=1 ;;
     *) echo "Unknown option: $arg"; exit 1 ;;
   esac
 done
@@ -48,7 +51,7 @@ if ! command -v hf >/dev/null; then
   pip install -U huggingface_hub
 fi
 
-# ---------- 2a. prebuilt binary ----------
+# ---------- 2a. prebuilt binary (optional) ----------
 try_prebuilt() {
   for bin in python3 unzip; do
     command -v "$bin" >/dev/null || { echo "need '$bin' for the prebuilt download"; return 1; }
@@ -101,7 +104,7 @@ print(best[1] if best else "")
   return 1
 }
 
-# ---------- 2b. compile from source ----------
+# ---------- 2b. compile from source (default) ----------
 build_from_source() {
   for bin in cmake g++ make; do
     command -v "$bin" >/dev/null || { echo "Missing '$bin'. Install it (e.g. sudo apt-get install -y build-essential cmake)"; exit 1; }
@@ -112,10 +115,15 @@ build_from_source() {
     rm -rf "$SD_DIR"      # only holds leftovers from a failed prebuilt install
     git clone --recursive --depth 1 --shallow-submodules \
       https://github.com/leejet/stable-diffusion.cpp "$SD_DIR"
+  else
+    log "stable-diffusion.cpp already cloned (skipping clone)"
   fi
 
   local gen=() launcher=()
-  command -v ninja >/dev/null && gen=(-G Ninja)
+  # Only pick a generator for a fresh build dir; changing it on an existing one makes cmake fail
+  if [[ ! -f "$SD_DIR/build/CMakeCache.txt" ]] && command -v ninja >/dev/null; then
+    gen=(-G Ninja)
+  fi
   command -v ccache >/dev/null && launcher=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
 
   log "Compiling sd-cli with $JOBS jobs (10-25 min on 2 physical cores)"
@@ -123,21 +131,24 @@ build_from_source() {
   cmake --build "$SD_DIR/build" --config Release -j"$JOBS" --target sd-cli
 }
 
+# ---------- 2c. choose ----------
+if [[ "$REBUILD" == 1 ]]; then
+  log "Removing existing build (--rebuild)"
+  rm -rf "$SD_DIR/build"
+fi
+
 if [[ -x "$SD_BIN" ]] && sd_works "$SD_BIN"; then
-  log "sd-cli already present and working (skipping; delete $SD_DIR/build to redo)"
-else
-  if [[ "$FORCE_BUILD" == 1 ]]; then
-    log "Compiling from source (--build)"
-    build_from_source
+  log "sd-cli already present and working (skipping; use --rebuild to recompile)"
+elif [[ "$PREBUILT" == 1 ]]; then
+  log "Trying prebuilt stable-diffusion.cpp release"
+  if try_prebuilt; then
+    log "Prebuilt binary is working"
   else
-    log "Trying prebuilt stable-diffusion.cpp release"
-    if try_prebuilt; then
-      log "Prebuilt binary is working"
-    else
-      log "Prebuilt unavailable, falling back to compiling"
-      build_from_source
-    fi
+    log "Prebuilt unavailable, falling back to compiling"
+    build_from_source
   fi
+else
+  build_from_source
 fi
 
 if ! sd_works "$SD_BIN"; then
