@@ -1,0 +1,30 @@
+
+models hf downloaded list
+
+pip install -U "huggingface_hub[cli]"
+
+# FLUX.1-schnell Q4_K_S transformer
+huggingface-cli download city96/FLUX.1-schnell-gguf flux1-schnell-Q4_K_S.gguf --local-dir .
+
+# T5-XXL encoder, Q4_K_M
+huggingface-cli download city96/t5-v1_1-xxl-encoder-gguf t5-v1_1-xxl-encoder-Q4_K_M.gguf --local-dir .
+
+# CLIP-L text encoder
+
+huggingface-cli download comfyanonymous/flux_text_encoders clip_l.safetensors --local-dir .
+
+huggingface-cli download black-forest-labs/FLUX.1-schnell ae.safetensors --local-dir .
+
+hf download city96/FLUX.1-schnell-gguf flux1-schnell-Q4_K_S.gguf --local-dir .
+hf download city96/t5-v1_1-xxl-encoder-gguf t5-v1_1-xxl-encoder-Q4_K_M.gguf --local-dir .
+hf download comfyanonymous/flux_text_encoders clip_l.safetensors --local-dir .
+hf download black-forest-labs/FLUX.1-schnell ae.safetensors --local-dir .   # gated: accept license + hf auth login first
+
+hf download stabilityai/sd-turbo sd_turbo.safetensors --local-dir models
+hf download stabilityai/sd-turbo --include "*.safetensors" --local-dir models/sd-turbo
+
+
+hf download madebyollin/taesd diffusion_pytorch_model.safetensors --local-dir models/taesd
+./stable-diffusion.cpp/build/bin/sd-cli -m models/sd_turbo.safetensors --taesd models/taesd/diffusion_pytorch_model.safetensors \
+  -p "a telescope" --steps 4 --cfg-scale 1.0 --sampling-method euler -W 512 -H 512 -o test.png
+  
