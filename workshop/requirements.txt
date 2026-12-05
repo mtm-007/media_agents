@@ -1,10 +1,25 @@
-dotenv
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+# agent
 pydantic-ai>=0.4.0
 openai>=1.0.0
 python-dotenv>=1.0.0
 requests>=2.31.0
 truststore>=0.8.0
+groq
 pillow>=10.0.0
+
+# notebooks
 jupyter>=1.0.0
 ipykernel>=6.0.0
-groq
+
+# local image gen server (CPU)
+torch
+fastapi
+uvicorn
+diffusers
+transformers
+accelerate
+sentencepiece
+protobuf
+huggingface_hub[cli]
