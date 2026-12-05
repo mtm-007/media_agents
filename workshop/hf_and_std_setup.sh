@@ -1,27 +1,46 @@
 #!/usr/bin/env bash
-# setup.sh — build stable-diffusion.cpp and download model weights.
+# setup.sh — get stable-diffusion.cpp (prebuilt if possible, else compile) and download model weights.
 #
 # Usage (from anywhere):
-#   bash setup.sh              # SD-Turbo + TAESD (what server.py uses now)
+#   bash setup.sh              # prebuilt binary (fallback: compile) + SD-Turbo + TAESD
+#   bash setup.sh --build      # skip the prebuilt download, always compile
 #   bash setup.sh --with-flux  # also FLUX.1-schnell GGUF files (~11GB, gated VAE)
+#   (flags can be combined)
+#
+# Env: JOBS=2 bash setup.sh   # override parallel compile jobs
 set -euo pipefail
 
 # Always work relative to this script, so paths match server.py's defaults
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
 WITH_FLUX=0
-[[ "${1:-}" == "--with-flux" ]] && WITH_FLUX=1
+FORCE_BUILD=0
+for arg in "$@"; do
+  case "$arg" in
+    --with-flux) WITH_FLUX=1 ;;
+    --build)     FORCE_BUILD=1 ;;
+    *) echo "Unknown option: $arg"; exit 1 ;;
+  esac
+done
 
 SD_DIR="stable-diffusion.cpp"
+SD_BIN="$SD_DIR/build/bin/sd-cli"
 MODELS="models"
-JOBS="$(nproc)"
+JOBS="${JOBS:-$(nproc)}"
 
 log() { printf '\n==> %s\n' "$*"; }
 
+# Does this binary actually run on this machine? (catches glibc / missing-lib problems)
+sd_works() {
+  local out
+  out="$("$1" --help 2>&1 || true)"
+  grep -qiE "usage|--model|--prompt" <<<"$out"
+}
+
 # ---------- 1. prerequisites ----------
 log "Checking prerequisites"
-for bin in git cmake g++ make; do
-  command -v "$bin" >/dev/null || { echo "Missing '$bin'. Install it (e.g. sudo apt-get install -y build-essential cmake git)"; exit 1; }
+for bin in git curl; do
+  command -v "$bin" >/dev/null || { echo "Missing '$bin'. Install it (e.g. sudo apt-get install -y git curl)"; exit 1; }
 done
 
 if ! command -v hf >/dev/null; then
@@ -29,24 +48,100 @@ if ! command -v hf >/dev/null; then
   pip install -U huggingface_hub
 fi
 
-# ---------- 2. stable-diffusion.cpp ----------
-if [[ ! -d "$SD_DIR" ]]; then
-  log "Cloning stable-diffusion.cpp"
-  git clone --recursive https://github.com/leejet/stable-diffusion.cpp "$SD_DIR"
+# ---------- 2a. prebuilt binary ----------
+try_prebuilt() {
+  for bin in python3 unzip; do
+    command -v "$bin" >/dev/null || { echo "need '$bin' for the prebuilt download"; return 1; }
+  done
+
+  local api="https://api.github.com/repos/leejet/stable-diffusion.cpp/releases/latest"
+  local url
+  url="$(curl -fsSL "$api" | python3 -c '
+import json, sys
+bad = ("cuda","cublas","vulkan","rocm","hip","sycl","metal","opencl","musa",
+       "win","darwin","macos","android","arm","aarch")
+best = None
+for a in json.load(sys.stdin).get("assets", []):
+    n = a["name"].lower()
+    if not n.endswith(".zip") or "linux" not in n: continue
+    if not any(k in n for k in ("x86_64","x64","amd64")): continue
+    if any(b in n for b in bad): continue
+    if "noavx" in n: rank = 4
+    elif "avx512" in n: rank = 0
+    elif "avx2" in n: rank = 1
+    elif "avx" in n: rank = 2
+    else: rank = 3
+    if best is None or rank < best[0]: best = (rank, a["browser_download_url"])
+print(best[1] if best else "")
+')" || { echo "could not query GitHub releases"; return 1; }
+
+  [[ -n "$url" ]] || { echo "no matching Linux x86_64 CPU asset found"; return 1; }
+  echo "using prebuilt: $url"
+
+  local tmp; tmp="$(mktemp -d)"
+  if ! curl -fSL -o "$tmp/sd.zip" "$url" || ! unzip -q "$tmp/sd.zip" -d "$tmp/x"; then
+    rm -rf "$tmp"; return 1
+  fi
+
+  local found
+  found="$(find "$tmp/x" -type f \( -name sd-cli -o -name sd \) | head -n1)"
+  if [[ -z "$found" ]]; then rm -rf "$tmp"; echo "no sd/sd-cli inside the zip"; return 1; fi
+
+  mkdir -p "$SD_DIR/build/bin"
+  cp -a "$(dirname "$found")"/. "$SD_DIR/build/bin/"      # keep any bundled .so files next to it
+  [[ -e "$SD_BIN" ]] || cp "$SD_DIR/build/bin/$(basename "$found")" "$SD_BIN"
+  chmod +x "$SD_DIR/build/bin/"* 2>/dev/null || true
+  rm -rf "$tmp"
+
+  if sd_works "$SD_BIN"; then
+    return 0
+  fi
+  echo "prebuilt binary doesn't run on this machine"
+  rm -rf "$SD_DIR/build"
+  return 1
+}
+
+# ---------- 2b. compile from source ----------
+build_from_source() {
+  for bin in cmake g++ make; do
+    command -v "$bin" >/dev/null || { echo "Missing '$bin'. Install it (e.g. sudo apt-get install -y build-essential cmake)"; exit 1; }
+  done
+
+  if [[ ! -f "$SD_DIR/CMakeLists.txt" ]]; then
+    log "Cloning stable-diffusion.cpp"
+    rm -rf "$SD_DIR"      # only holds leftovers from a failed prebuilt install
+    git clone --recursive --depth 1 --shallow-submodules \
+      https://github.com/leejet/stable-diffusion.cpp "$SD_DIR"
+  fi
+
+  local gen=() launcher=()
+  command -v ninja >/dev/null && gen=(-G Ninja)
+  command -v ccache >/dev/null && launcher=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+
+  log "Compiling sd-cli with $JOBS jobs (10-25 min on 2 physical cores)"
+  cmake -S "$SD_DIR" -B "$SD_DIR/build" -DCMAKE_BUILD_TYPE=Release "${gen[@]}" "${launcher[@]}"
+  cmake --build "$SD_DIR/build" --config Release -j"$JOBS" --target sd-cli
+}
+
+if [[ -x "$SD_BIN" ]] && sd_works "$SD_BIN"; then
+  log "sd-cli already present and working (skipping; delete $SD_DIR/build to redo)"
 else
-  log "stable-diffusion.cpp already cloned (skipping)"
+  if [[ "$FORCE_BUILD" == 1 ]]; then
+    log "Compiling from source (--build)"
+    build_from_source
+  else
+    log "Trying prebuilt stable-diffusion.cpp release"
+    if try_prebuilt; then
+      log "Prebuilt binary is working"
+    else
+      log "Prebuilt unavailable, falling back to compiling"
+      build_from_source
+    fi
+  fi
 fi
 
-if [[ ! -x "$SD_DIR/build/bin/sd-cli" ]]; then
-  log "Building (this takes a few minutes)"
-  cmake -S "$SD_DIR" -B "$SD_DIR/build"
-  cmake --build "$SD_DIR/build" --config Release -j"$JOBS"
-else
-  log "sd-cli already built (skipping; delete $SD_DIR/build to rebuild)"
-fi
-
-if [[ ! -x "$SD_DIR/build/bin/sd-cli" ]]; then
-  echo "Build finished but sd-cli is missing. Check: ls $SD_DIR/build/bin"
+if ! sd_works "$SD_BIN"; then
+  echo "sd-cli is missing or doesn't run. Check: ls $SD_DIR/build/bin"
   echo "Older versions name it 'sd'; if so run the server with SD_BIN=./$SD_DIR/build/bin/sd"
   exit 1
 fi
