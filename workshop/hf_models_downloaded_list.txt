@@ -28,3 +28,13 @@ hf download madebyollin/taesd diffusion_pytorch_model.safetensors --local-dir mo
 ./stable-diffusion.cpp/build/bin/sd-cli -m models/sd_turbo.safetensors --taesd models/taesd/diffusion_pytorch_model.safetensors \
   -p "a telescope" --steps 4 --cfg-scale 1.0 --sampling-method euler -W 512 -H 512 -o test.png
   
+
+inside models dir ls
+ae.safetensors      flux1-schnell-Q4_K_S.gguf  t5-v1_1-xxl-encoder-Q4_K_M.gguf
+clip_l.safetensors  sd_turbo.safetensors       taesd
+
+cd ~/media_agents/workshop
+git clone --recursive https://github.com/leejet/stable-diffusion.cpp
+cd stable-diffusion.cpp
+cmake -B build && cmake --build build --config Release -j$(nproc)
+ls build/bin     # look for sd-cli (or sd in older versions)
