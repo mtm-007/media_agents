@@ -4,20 +4,23 @@
 #   stable-diffusion.cpp/build-cpu/    CPU binary
 #   stable-diffusion.cpp/build-cuda/   CUDA binary (for the GPU(s) you choose)
 #
+# Default: builds BOTH (CPU first, then CUDA), even if this machine has no GPU.
+# The CUDA build only needs nvcc (CUDA toolkit), not a GPU or driver.
+#
 # Usage:
-#   bash setup.sh                  # auto: CUDA build if a GPU + nvcc are found, else CPU
-#   bash setup.sh --cpu            # build/check only the CPU binary
-#   bash setup.sh --both           # CPU binary first, then CUDA (needs GPUS=... or a local GPU)
-#   GPUS=t4,l4 bash setup.sh --no-models   # build CUDA for T4 + L4 on a box with no GPU
-#   bash setup.sh --for-gpu=t4,l4  # same as GPUS=...
-#   bash setup.sh --cuda           # require CUDA (error if no GPU and no GPUS given)
-#   bash setup.sh --prebuilt       # CPU only: try a prebuilt release first
-#   bash setup.sh --rebuild        # rebuild ONLY the backend selected this run
-#   bash setup.sh --no-models      # build only
-#   bash setup.sh --with-flux      # also FLUX.1-schnell GGUF files (~11GB, gated VAE)
+#   bash setup.sh                       # CPU + CUDA (default targets: t4,l4 if no local GPU)
+#   bash setup.sh --cpu                 # CPU binary only
+#   bash setup.sh --cuda                # CUDA binary only (error if nvcc is missing)
+#   DEFAULT_GPUS=t4 bash setup.sh       # CUDA for T4 only (when no local GPU)
+#   GPUS=t4,l4,h100 bash setup.sh       # CUDA for exactly these GPUs (also --for-gpu=...)
+#   bash setup.sh --prebuilt            # CPU only: try a prebuilt release first
+#   bash setup.sh --rebuild             # rebuild ONLY the backend(s) selected this run
+#   bash setup.sh --no-models           # build only, skip downloads
+#   bash setup.sh --with-flux           # also FLUX.1-schnell GGUF files (~11GB, gated VAE)
 #
 # GPU names: v100 t4 a100 a10 a10g a40 l4 l40 l40s h100 h200 b200, or raw numbers (75, 89, ...)
-# Env: JOBS=2  CUDA_ARCHS="75"  EXTRA_ARCHS="89"  GPUS="t4,l4"
+# Env: JOBS=2  GPUS="t4,l4"  DEFAULT_GPUS="t4,l4"  CUDA_ARCHS="75"  EXTRA_ARCHS="89"
+#      CUDAHOSTCXX=/usr/bin/g++-12   (auto-set when needed, see build_from_source)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 SELF="$(pwd)/$(basename "${BASH_SOURCE[0]}")"
@@ -38,13 +41,16 @@ for arg in "$@"; do
   esac
 done
 
+# Default: build CPU and CUDA. --cpu or --cuda select just one.
+[[ "$MODE" == auto ]] && BOTH=1
+
 SD_DIR="stable-diffusion.cpp"
 MODELS="models"
 JOBS="${JOBS:-$(nproc)}"
 
 log() { printf '\n==> %s\n' "$*"; }
 
-# --both: run a CPU-only pass first, then continue below as the normal (CUDA) pass
+# --both: run a CPU-only pass first (child process), then continue below as the CUDA pass
 if [[ "$BOTH" == 1 ]]; then
   child=(--cpu --no-models)
   [[ "$REBUILD" == 1 ]] && child+=(--rebuild)
@@ -112,14 +118,23 @@ detect_backend() {
   [[ "$MODE" == cpu ]] && return 0
 
   if [[ -n "$GPUS" ]]; then
+    # Explicit target: no local GPU needed, only the CUDA toolkit
     find_nvcc || { echo "Building for GPUS=$GPUS needs nvcc (CUDA toolkit) on this machine. A GPU is not required."; exit 1; }
     ARCHS="$(resolve_archs "$GPUS")"
     GPU_DESC="chosen target: $GPUS"
-  else
-    if [[ "$HAS_DRIVER" == 0 ]]; then
-      [[ "$MODE" == cuda ]] && { echo "--cuda needs a local NVIDIA GPU, or choose one with GPUS=t4 / --for-gpu=t4"; exit 1; }
+
+  elif [[ "$HAS_DRIVER" == 0 ]]; then
+    # No local GPU: cross-build for default targets if the toolkit is here
+    if ! find_nvcc; then
+      echo "nvcc (CUDA toolkit) not found: skipping the CUDA binary."
+      [[ "$MODE" == cuda ]] && exit 1
       return 0
     fi
+    ARCHS="$(resolve_archs "${DEFAULT_GPUS:-t4,l4}")"
+    GPU_DESC="no local GPU; default targets ${DEFAULT_GPUS:-t4,l4}"
+
+  else
+    # Local GPU: detect its architecture
     local name cap arch archs=()
     if nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader >/dev/null 2>&1; then
       while IFS=, read -r name cap; do
@@ -137,10 +152,11 @@ detect_backend() {
     if ! find_nvcc; then
       echo "GPU detected (${GPU_DESC}) but nvcc (CUDA toolkit) is missing."
       [[ "$MODE" == cuda ]] && exit 1
-      echo "Falling back to a CPU build."; ARCHS=""; return 0
+      echo "Skipping the CUDA binary."; ARCHS=""; return 0
     fi
   fi
 
+  # Overrides apply in every case above
   [[ -n "${CUDA_ARCHS:-}" ]] && ARCHS="$CUDA_ARCHS"
   if [[ -n "${EXTRA_ARCHS:-}" ]]; then
     ARCHS="$(printf '%s\n' ${ARCHS//;/ } ${EXTRA_ARCHS//;/ } | sort -un | paste -sd';' -)"
@@ -148,7 +164,7 @@ detect_backend() {
   if [[ -z "$ARCHS" ]]; then
     echo "Couldn't work out the GPU architecture; set GPUS=t4 (for example) or CUDA_ARCHS=75"
     [[ "$MODE" == cuda ]] && exit 1
-    echo "Falling back to a CPU build."; return 0
+    return 0
   fi
   BACKEND=cuda
 }
@@ -266,13 +282,31 @@ build_from_source() {
     elif grep -q 'SD_CUBLAS' "$SD_DIR/CMakeLists.txt"; then opt=SD_CUBLAS
     else echo "Can't find a CUDA option in $SD_DIR/CMakeLists.txt; check the README build section"; exit 1; fi
     backend_flags=("-D${opt}=ON" "-DCMAKE_CUDA_ARCHITECTURES=$ARCHS")
+
+    # nvcc 12.0 rejects GCC > 12 (Ubuntu 24.04 defaults to GCC 13): use g++-12 for CUDA if available
+    local gcc_major; gcc_major="$(gcc -dumpversion | cut -d. -f1)"
+    if [[ -z "${CUDAHOSTCXX:-}" && "$gcc_major" -gt 12 ]]; then
+      if command -v g++-12 >/dev/null; then
+        export CUDAHOSTCXX="$(command -v g++-12)"
+        echo "GCC $gcc_major is too new for this nvcc; using CUDAHOSTCXX=$CUDAHOSTCXX"
+      else
+        echo "Warning: GCC $gcc_major may be rejected by nvcc. If the build fails, run:"
+        echo "  sudo apt-get install -y gcc-12 g++-12"
+      fi
+    fi
+    [[ -n "${CUDAHOSTCXX:-}" ]] && backend_flags+=("-DCMAKE_CUDA_HOST_COMPILER=$CUDAHOSTCXX")
+
     log "Compiling sd-cli with CUDA ($opt), architectures $ARCHS, $JOBS jobs -> $BUILD_DIR"
   else
     log "Compiling sd-cli for CPU with $JOBS jobs -> $BUILD_DIR (10-25 min on 2 physical cores)"
   fi
 
-  cmake -S "$SD_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release \
-    "${gen[@]}" "${launcher[@]}" "${backend_flags[@]}"
+  if ! cmake -S "$SD_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release \
+       "${gen[@]}" "${launcher[@]}" "${backend_flags[@]}"; then
+    rm -rf "$BUILD_DIR"   # CMake caches the compiler choice: don't leave a bad configure behind
+    echo "cmake configure failed; removed $BUILD_DIR so the next run starts clean."
+    exit 1
+  fi
   cmake --build "$BUILD_DIR" --config Release -j"$JOBS" --target sd-cli
 }
 
@@ -313,8 +347,9 @@ fi
 
 if [[ "$NO_MODELS" == 1 ]]; then
   log "Build done ($WANT in $BUILD_DIR). Skipping model downloads (--no-models)."
-  [[ "$BACKEND" == cuda && "$HAS_DRIVER" == 0 ]] && \
+  if [[ "$BACKEND" == cuda && "$HAS_DRIVER" == 0 ]]; then
     echo "Untested: run one --steps 1 generation on the GPU machine and check the log names a CUDA device."
+  fi
   exit 0
 fi
 
