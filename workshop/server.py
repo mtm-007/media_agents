@@ -97,20 +97,6 @@ def generate(r: Req):
         if rc or not os.path.exists(out):
             raise HTTPException(500, tail.decode(errors="replace")[-1500:])
         b64 = base64.b64encode(open(out, "rb").read()).decode()
-    return {"created": int(time.time()), "data": [{"b64_json": b64}]}
+    #return {"created": int(time.time()), "data": [{"b64_json": b64}]}
+    return {"created": int(time.time()), "data": [{"b64_json": b64}], "timing": {"total_s": round(time.time() - t0, 1)}}
 
-
-
-
-    #     t0 = time.time()
-    #     try:
-    #         p = subprocess.run(cmd, capture_output=True, text=True)
-    #     except FileNotFoundError as e:
-    #         raise HTTPException(500, f"sd binary not found: {e}")
-    #     print(f"[sd-cli] {time.time()-t0:.1f}s, threads={THREADS}, "
-    #           f"taesd={os.path.exists(TAESD)}, rc={p.returncode}")
-    #     print((p.stderr or p.stdout)[-1200:])
-    #     if p.returncode or not os.path.exists(out):
-    #         raise HTTPException(500, (p.stderr or p.stdout)[-1500:])
-    #     b64 = base64.b64encode(open(out, "rb").read()).decode()
-    # return {"created": int(time.time()), "data": [{"b64_json": b64}]}
