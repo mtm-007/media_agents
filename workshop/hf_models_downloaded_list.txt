@@ -38,3 +38,46 @@ git clone --recursive https://github.com/leejet/stable-diffusion.cpp
 cd stable-diffusion.cpp
 cmake -B build && cmake --build build --config Release -j$(nproc)
 ls build/bin     # look for sd-cli (or sd in older versions)
+
+
+# cuda binary build
+
+nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv   # confirm the T4
+nvcc --version                                                      # need the CUDA toolkit
+
+cmake -S stable-diffusion.cpp -B stable-diffusion.cpp/build \
+  -DCMAKE_BUILD_TYPE=Release -DSD_CUDA=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="75;89"
+cmake --build stable-diffusion.cpp/build --config Release -j$(nproc) --target sd-cli
+
+
+One-time setup
+bash
+pip install -U huggingface_hub     # provides the `hf` command
+hf auth login                      # only needed for gated repos (FLUX VAE) or to avoid rate limits
+Per model
+
+SD-Turbo + TAESD (what you run now)
+
+bash
+hf download stabilityai/sd-turbo sd_turbo.safetensors --local-dir models
+hf download madebyollin/taesd diffusion_pytorch_model.safetensors --local-dir models/taesd
+
+SDXL-Turbo
+
+bash
+hf download stabilityai/sdxl-turbo sd_xl_turbo_1.0_fp16.safetensors --local-dir models
+
+SDXL base
+
+bash
+hf download stabilityai/stable-diffusion-xl-base-1.0 sd_xl_base_1.0.safetensors --local-dir models
+
+FLUX.1-schnell (GGUF set, about 11GB)
+
+bash
+hf download city96/FLUX.1-schnell-gguf flux1-schnell-Q4_K_S.gguf --local-dir models
+hf download city96/t5-v1_1-xxl-encoder-gguf t5-v1_1-xxl-encoder-Q4_K_M.gguf --local-dir models
+hf download comfyanonymous/flux_text_encoders clip_l.safetensors --local-dir models
+# gated: accept the license on huggingface.co/black-forest-labs/FLUX.1-schnell first, then:
+hf download black-forest-labs/FLUX.1-schnell ae.safetensors --local-dir models

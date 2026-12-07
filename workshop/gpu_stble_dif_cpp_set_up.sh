@@ -6,6 +6,7 @@
 #
 # Default: builds BOTH (CPU first, then CUDA), even if this machine has no GPU.
 # The CUDA build only needs nvcc (CUDA toolkit), not a GPU or driver.
+# The newest nvcc found (PATH or /usr/local/cuda-*) is used; 12.4+ is recommended.
 #
 # Usage:
 #   bash setup.sh                       # CPU + CUDA (default targets: t4,l4 if no local GPU)
@@ -20,7 +21,8 @@
 #
 # GPU names: v100 t4 a100 a10 a10g a40 l4 l40 l40s h100 h200 b200, or raw numbers (75, 89, ...)
 # Env: JOBS=2  GPUS="t4,l4"  DEFAULT_GPUS="t4,l4"  CUDA_ARCHS="75"  EXTRA_ARCHS="89"
-#      CUDAHOSTCXX=/usr/bin/g++-12   (auto-set when needed, see build_from_source)
+#      SD_REF=<tag|commit>   pin the stable-diffusion.cpp source (applies on a fresh clone)
+#      CUDAHOSTCXX=/usr/bin/g++-12   force a CUDA host compiler
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 SELF="$(pwd)/$(basename "${BASH_SOURCE[0]}")"
@@ -104,11 +106,26 @@ arch_from_name() {
   esac
 }
 
+# Find the NEWEST nvcc (PATH or /usr/local/cuda-*), pin it, and put it first on PATH.
+NVCC=""; NVCC_VER=0
+nvcc_ver() {   # prints 1206 for "release 12.6"
+  "$1" --version 2>/dev/null | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\).*/\1 \2/p' \
+    | { read -r a b || true; echo $(( ${a:-0} * 100 + ${b:-0} )); }
+}
 find_nvcc() {
-  if ! command -v nvcc >/dev/null && [[ -x /usr/local/cuda/bin/nvcc ]]; then
-    export PATH="/usr/local/cuda/bin:$PATH"
+  local c v
+  for c in /usr/local/cuda-*/bin/nvcc /usr/local/cuda/bin/nvcc "$(command -v nvcc 2>/dev/null || true)"; do
+    [[ -n "$c" && -x "$c" ]] || continue
+    v="$(nvcc_ver "$c")"
+    if (( v > NVCC_VER )); then NVCC="$c"; NVCC_VER="$v"; fi
+  done
+  [[ -n "$NVCC" ]] || return 1
+  export PATH="$(dirname "$NVCC"):$PATH" CUDACXX="$NVCC"
+  if (( NVCC_VER < 1204 )); then
+    echo "Warning: nvcc $((NVCC_VER/100)).$((NVCC_VER%100)) is old; recent stable-diffusion.cpp may fail to compile (bf16.cu)." >&2
+    echo "         Install CUDA 12.6 (cuda-toolkit-12-6 from NVIDIA's apt repo) and re-run." >&2
   fi
-  command -v nvcc >/dev/null
+  return 0
 }
 
 # ---------- 0. choose backend ----------
@@ -185,6 +202,7 @@ migrate_legacy
 detect_backend
 if [[ "$BACKEND" == cuda ]]; then
   echo "GPU: ${GPU_DESC:-n/a}"
+  echo "nvcc: $NVCC (release $((NVCC_VER/100)).$((NVCC_VER%100)))"
   echo "Build target: CUDA, architectures: $ARCHS"
   WANT="cuda:$ARCHS"
   BUILD_DIR="$SD_DIR/build-cuda"
@@ -264,50 +282,75 @@ build_from_source() {
     command -v "$bin" >/dev/null || { echo "Missing '$bin'. Install it (e.g. sudo apt-get install -y build-essential cmake)"; exit 1; }
   done
   if [[ ! -f "$SD_DIR/CMakeLists.txt" ]]; then
-    log "Cloning stable-diffusion.cpp"
+    log "Cloning stable-diffusion.cpp${SD_REF:+ (pinned to $SD_REF)}"
     rm -rf "$SD_DIR"
-    git clone --recursive --depth 1 --shallow-submodules \
-      https://github.com/leejet/stable-diffusion.cpp "$SD_DIR"
+    if [[ -n "${SD_REF:-}" ]]; then
+      # a pinned ref needs full history
+      git clone --recursive https://github.com/leejet/stable-diffusion.cpp "$SD_DIR"
+      git -C "$SD_DIR" checkout "$SD_REF"
+      git -C "$SD_DIR" submodule update --init --recursive
+    else
+      git clone --recursive --depth 1 --shallow-submodules \
+        https://github.com/leejet/stable-diffusion.cpp "$SD_DIR"
+    fi
   else
     log "stable-diffusion.cpp already cloned (skipping clone)"
   fi
 
   local gen=() launcher=() backend_flags=()
-  if [[ ! -f "$BUILD_DIR/CMakeCache.txt" ]] && command -v ninja >/dev/null; then gen=(-G Ninja); fi
-  command -v ccache >/dev/null && launcher=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
 
   if [[ "$BACKEND" == cuda ]]; then
     local opt   # option name differs between versions: read it from this checkout
     if   grep -q 'SD_CUDA'   "$SD_DIR/CMakeLists.txt"; then opt=SD_CUDA
     elif grep -q 'SD_CUBLAS' "$SD_DIR/CMakeLists.txt"; then opt=SD_CUBLAS
     else echo "Can't find a CUDA option in $SD_DIR/CMakeLists.txt; check the README build section"; exit 1; fi
-    backend_flags=("-D${opt}=ON" "-DCMAKE_CUDA_ARCHITECTURES=$ARCHS")
+    backend_flags=("-D${opt}=ON" "-DCMAKE_CUDA_ARCHITECTURES=$ARCHS" "-DCMAKE_CUDA_COMPILER=$NVCC")
 
-    # nvcc 12.0 rejects GCC > 12 (Ubuntu 24.04 defaults to GCC 13): use g++-12 for CUDA if available
+    # nvcc older than 12.4 rejects GCC 13+: use g++-12 as the CUDA host compiler if available
     local gcc_major; gcc_major="$(gcc -dumpversion | cut -d. -f1)"
-    if [[ -z "${CUDAHOSTCXX:-}" && "$gcc_major" -gt 12 ]]; then
+    if (( NVCC_VER < 1204 )) && [[ -z "${CUDAHOSTCXX:-}" && "$gcc_major" -gt 12 ]]; then
       if command -v g++-12 >/dev/null; then
         export CUDAHOSTCXX="$(command -v g++-12)"
         echo "GCC $gcc_major is too new for this nvcc; using CUDAHOSTCXX=$CUDAHOSTCXX"
       else
-        echo "Warning: GCC $gcc_major may be rejected by nvcc. If the build fails, run:"
+        echo "Warning: GCC $gcc_major may be rejected by this nvcc. If the build fails, run:"
         echo "  sudo apt-get install -y gcc-12 g++-12"
       fi
     fi
     [[ -n "${CUDAHOSTCXX:-}" ]] && backend_flags+=("-DCMAKE_CUDA_HOST_COMPILER=$CUDAHOSTCXX")
 
-    log "Compiling sd-cli with CUDA ($opt), architectures $ARCHS, $JOBS jobs -> $BUILD_DIR"
+    # A leftover build dir caches the compiler it was configured with: drop it if that differs
+    if [[ -f "$BUILD_DIR/CMakeCache.txt" ]] && ! grep -q "^CMAKE_CUDA_COMPILER:.*=$NVCC\$" "$BUILD_DIR/CMakeCache.txt"; then
+      echo "Stale CUDA build dir (configured with a different nvcc): removing $BUILD_DIR"
+      rm -rf "$BUILD_DIR"
+    fi
+
+    log "Compiling sd-cli with CUDA ($opt), nvcc $((NVCC_VER/100)).$((NVCC_VER%100)), architectures $ARCHS, $JOBS jobs -> $BUILD_DIR"
   else
     log "Compiling sd-cli for CPU with $JOBS jobs -> $BUILD_DIR (10-25 min on 2 physical cores)"
   fi
 
+  # Pick a generator only for a fresh build dir (changing it on an existing one makes cmake fail)
+  if [[ ! -f "$BUILD_DIR/CMakeCache.txt" ]] && command -v ninja >/dev/null; then gen=(-G Ninja); fi
+  command -v ccache >/dev/null && launcher=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+
   if ! cmake -S "$SD_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release \
        "${gen[@]}" "${launcher[@]}" "${backend_flags[@]}"; then
-    rm -rf "$BUILD_DIR"   # CMake caches the compiler choice: don't leave a bad configure behind
+    rm -rf "$BUILD_DIR"   # don't leave a bad configure (and its cached compiler) behind
     echo "cmake configure failed; removed $BUILD_DIR so the next run starts clean."
     exit 1
   fi
-  cmake --build "$BUILD_DIR" --config Release -j"$JOBS" --target sd-cli
+  if ! cmake --build "$BUILD_DIR" --config Release -j"$JOBS" --target sd-cli; then
+    echo "Build failed. Look for the first line containing 'error:' above (not the final gmake lines)."
+    echo "$BUILD_DIR is kept for an incremental retry; use --rebuild for a clean start."
+    exit 1
+  fi
+
+  # Record what produced this binary, so it can be reproduced after a re-clone
+  {
+    echo "commit: $(git -C "$SD_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    [[ "$BACKEND" == cuda ]] && echo "nvcc: $((NVCC_VER/100)).$((NVCC_VER%100))"
+  } > "$BUILD_DIR/.commit"
 }
 
 # ---------- 2c. choose ----------
