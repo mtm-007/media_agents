@@ -1,4 +1,4 @@
-#--extra-index-url https://download.pytorch.org/whl/cpu
+--extra-index-url https://download.pytorch.org/whl/cpu
 
 # agent
 pydantic-ai>=0.4.0
