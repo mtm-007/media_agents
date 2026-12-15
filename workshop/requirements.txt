@@ -25,3 +25,5 @@ protobuf
 
 huggingface_hub
 #huggingface_hub[cli]
+
+nebius-serverless>=0.2.1,<0.3 
