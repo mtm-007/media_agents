@@ -6,7 +6,7 @@ openai>=1.0.0
 python-dotenv>=1.0.0
 requests  #>=2.31.0
 truststore>=0.8.0
-groq
+#groq
 pillow>=10.0.0
 
 # notebooks
@@ -14,16 +14,17 @@ jupyter>=1.0.0
 ipykernel>=6.0.0
 
 # local image gen server (CPU)
-torch
-fastapi
-uvicorn
-diffusers
-transformers
-accelerate
-sentencepiece
-protobuf
+#torch
+#fastapi
+#uvicorn
+#diffusers
+#transformers
+#accelerate
+#sentencepiece
+#protobuf
 
-huggingface_hub
+#huggingface_hub
 #huggingface_hub[cli]
 
 nebius-serverless>=0.2.1,<0.3 
+awscli

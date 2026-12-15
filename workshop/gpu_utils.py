@@ -25,14 +25,23 @@ def nebius(*args: str) -> dict:
         return {"output": result.stdout.strip()}
 
 
-def s3(*args: str) -> None:
-    """Run an `aws s3` command against Nebius Object Storage."""
-    subprocess.run(
+# def s3(*args: str) -> None:
+#     """Run an `aws s3` command against Nebius Object Storage."""
+#     subprocess.run(
+#         ["aws", "s3", *args, "--endpoint-url", S3_ENDPOINT],
+#         check=True,
+#         capture_output=True,
+#         text=True,
+#     )
+
+def s3(*args: str) -> str:
+    result = subprocess.run(
         ["aws", "s3", *args, "--endpoint-url", S3_ENDPOINT],
-        check=True,
-        capture_output=True,
-        text=True,
+        capture_output=True, text=True,
     )
+    if result.returncode != 0:
+        raise RuntimeError(f"aws s3 {args[0]} failed: {result.stderr.strip()}")
+    return result.stdout
 
 
 # --- Costs: rate x seconds, as in Module 1, lesson 05 ---------------------------------------
